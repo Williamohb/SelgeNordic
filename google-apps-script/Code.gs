@@ -238,6 +238,7 @@ function onOpen() {
     .addSeparator()
     .addItem("Ordne fanen Kort (ramme og sortering)", "tidyCards")
     .addItem("Nøkkel for nettbutikken (PNordic)", "makeApiKey")
+    .addItem("Slå på e-post når status settes til Mottatt", "slaPaStatusEpost")
     .addItem("Slik fungerer det", "showHelp")
     .addToUi();
 }
@@ -519,7 +520,7 @@ function pakkeSendt_(d) {
     sendMail_({ to: OWNER_EMAIL, subject: "📦 Pakke sendt – tilbud #" + o.ref + " – " + o.name, name: SENDER_NAME,
       htmlBody: "<p>" + esc_(o.name) + " har sendt kortene for tilbud #" + esc_(o.ref) + ".</p>" +
         (sporing ? "<p>Sporingsnummer: <b>" + esc_(sporing) + "</b></p>" : "<p>Ingen sporingsnummer oppgitt.</p>") +
-        "<p>Velg PokéNordic → «Merk valgt tilbud som mottatt» når pakken kommer.</p>" });
+        "<p>Når pakken kommer: velg «Mottatt» i Status-kolonnen, eller PokéNordic → «Merk valgt tilbud som mottatt».</p>" });
     return json_({ ok: true, status: "Under transport" });
   } finally {
     lock.releaseLock();
@@ -559,17 +560,59 @@ function markReceived() {
   const rowNum = sh.getActiveRange().getRow();
   if (rowNum < 2) return;
   const o = readOffer_(ss, rowNum);
-  if (["Ny", "Venter på godkjenning", "Godkjent", "Under transport"].indexOf(o.status) < 0) {
+  if (FØR_MOTTATT.indexOf(o.status) < 0) {
     ui.alert("Tilbud #" + o.ref + " har status «" + o.status + "», så det kan ikke merkes som mottatt."); return;
   }
   setOffer_(ss, rowNum, { "Status": "Mottatt" });
-  if (isEmail_(o.contact)) {
-    sendMail_({ to: o.contact, subject: "Vi har mottatt kortene dine – tilbud #" + o.ref, replyTo: OWNER_EMAIL, name: SENDER_NAME,
-      htmlBody: '<div style="font-family:Arial,sans-serif;font-size:14px;color:#111"><p>Hei ' + esc_(o.name) + "!</p>" +
-        "<p>Pakken med kortene for tilbud <b>#" + esc_(o.ref) + "</b> har kommet fram. Vi kontrollerer kortene, og du får det endelige tilbudet på e-post innen 1–2 virkedager.</p>" +
-        '<p>Følg innsendingen: <a href="' + statusLenke_(o.ref) + '">' + statusLenke_(o.ref) + "</a></p><p>Hilsen PokéNordic</p></div>" });
+  const sendt = mottattEpost_(ss, o);
+  ui.alert("Tilbud #" + o.ref + " er merket som mottatt" + (sendt ? ", og selgeren har fått e-post." : "."));
+}
+
+// Statuser et tilbud kan ha før pakken er mottatt
+const FØR_MOTTATT = ["Ny", "Venter på godkjenning", "Godkjent", "Under transport"];
+
+// E-posten «Vi har mottatt kortene dine». Tidspunktet lagres i «Mottatt-varsel», så selgeren ikke får den to ganger.
+function mottattEpost_(ss, o) {
+  if (!isEmail_(o.contact)) return false;
+  const c = cols_(ss.getSheetByName("Tilbud"), ["Mottatt-varsel"]);
+  if (ss.getSheetByName("Tilbud").getRange(o.row, c["Mottatt-varsel"]).getValue()) return false;
+  sendMail_({ to: o.contact, subject: "Vi har mottatt kortene dine – tilbud #" + o.ref, replyTo: OWNER_EMAIL, name: SENDER_NAME,
+    htmlBody: '<div style="font-family:Arial,sans-serif;font-size:14px;color:#111"><p>Hei ' + esc_(o.name) + "!</p>" +
+      "<p>Pakken med kortene for tilbud <b>#" + esc_(o.ref) + "</b> har kommet fram. Vi kontrollerer kortene, og du får det endelige tilbudet på e-post innen 1–2 virkedager.</p>" +
+      '<p>Følg innsendingen: <a href="' + statusLenke_(o.ref) + '">' + statusLenke_(o.ref) + "</a></p><p>Hilsen PokéNordic</p></div>" });
+  setOffer_(ss, o.row, { "Mottatt-varsel": new Date() });
+  return true;
+}
+
+// Velger du «Mottatt» i Status-lista i fanen «Tilbud», får selgeren e-posten med en gang, som med menyvalget.
+// Vanlige onEdit-utløsere får ikke sende e-post, så denne må slås på én gang:
+// PokéNordic → «Slå på e-post når status settes til Mottatt».
+function vedStatusEndring(e) {
+  try {
+    if (!e || !e.range || e.value !== "Mottatt") return;  // e.value finnes bare når én celle er endret
+    const sh = e.range.getSheet();
+    if (sh.getName() !== "Tilbud" || e.range.getRow() < 2) return;
+    const c = cols_(sh, []);
+    if (e.range.getColumn() !== c["Status"]) return;
+    if (e.oldValue && FØR_MOTTATT.indexOf(String(e.oldValue)) < 0) return;  // f.eks. tilbake fra «Endelig tilbud sendt»
+    const ss = sh.getParent();
+    const o = readOffer_(ss, e.range.getRow());
+    if (!o.ref) return;
+    const sendt = mottattEpost_(ss, o);
+    ss.toast(sendt ? o.name + " har fått e-post om at kortene er mottatt." : "Merket som mottatt (ingen e-post: " +
+      (isEmail_(o.contact) ? "den er sendt før" : "mangler e-postadresse") + ").", "Tilbud #" + o.ref, 6);
+  } catch (err) {
+    try { e.range.getSheet().getParent().toast("Klarte ikke å sende e-post: " + err.message, "Feil", 10); } catch (x) {}
   }
-  ui.alert("Tilbud #" + o.ref + " er merket som mottatt" + (isEmail_(o.contact) ? ", og selgeren har fått e-post." : "."));
+}
+
+// Menyvalg: lager utløseren for vedStatusEndring (én gang). Google ber om tillatelse første gang.
+function slaPaStatusEpost() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const finnes = ScriptApp.getProjectTriggers().some((t) => t.getHandlerFunction() === "vedStatusEndring");
+  if (!finnes) ScriptApp.newTrigger("vedStatusEndring").forSpreadsheet(ss).onEdit().create();
+  SpreadsheetApp.getUi().alert(finnes ? "Det er allerede slått på." :
+    "Slått på. Velger du «Mottatt» i Status-kolonnen i fanen «Tilbud», får selgeren e-post med en gang.");
 }
 
 /* ======================================================================

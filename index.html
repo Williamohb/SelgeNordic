@@ -1168,9 +1168,11 @@ const CONFIG = {
   tradeRate: 0.83,                  // innbytte: andel av markedspris som tilgode i nettbutikken
   jpCashRate: 0.72,                 // egen utbetalingssats for japanske kort (null = som engelske)
   jpTradeRate: 0.80,              // egen innbyttesats for japanske kort (null = som engelske)
-  // Settoversikten («Settoversikt») viser ikke billige vanlige kort, så den ikke blir en vei inn for bulk:
-  // varianter under setMinNok (utbetaling, NM) skjules, unntatt kort med høyere sjeldenhet enn setLowRarities.
+  // Billige vanlige kort: varianter under setMinNok (utbetaling, NM) kjøpes som bulk etter vekt, unntatt kort med
+  // høyere sjeldenhet enn setLowRarities. Gjelder alltid importen («Importer samling»). I settoversikten bare når
+  // setShowCheap er false. Test: true = alle kort vises i settoversikten. Sett til false for å skjule dem igjen.
   setMinNok: 5,
+  setShowCheap: true,
   setLowRarities: ["Common", "Uncommon", "Rare", "Holo Rare", "Common Holo", "Promo", "None", "Unconfirmed", ""],
   setEnergyMinNok: 20,              // basisenergi («Basic Fire Energy») vises bare fra denne verdien (f.eks. gull-energi)
   setHideJpRarities: ["Pikachu Rare"], // japanske sjeldenheter som aldri vises i settoversikten
@@ -1825,14 +1827,17 @@ function renderSettListe() {
   }).join("");
 }
 
-// Vises varianten i settoversikten? Billige vanlige kort (under CONFIG.setMinNok i NM-utbetaling) skjules,
-// unntatt sjeldnere kort (Double Rare og oppover). Ingen pris = vises ikke heller.
+// Vises varianten i settoversikten? Ingen pris, vanlig basisenergi og skjulte japanske sjeldenheter vises ikke.
+// Billige vanlige kort skjules bare når CONFIG.setShowCheap er false.
 function settVises(c, usdP) {
   if (!usdP) return false;
   if (c.lang === "jp" && (CONFIG.setHideJpRarities || []).includes(c.rarity)) return false;
   if (/^Basic .*Energy\b/i.test(c.name)) return payout(usdP, "NM", "cash", c.lang) >= (CONFIG.setEnergyMinNok || 0);
-  if (!(CONFIG.setLowRarities || []).includes(c.rarity || "")) return true;
-  return payout(usdP, "NM", "cash", c.lang) >= (CONFIG.setMinNok || 0);
+  return CONFIG.setShowCheap || !underMinstepris(c, usdP);
+}
+// Billig vanlig kort (under CONFIG.setMinNok i NM-utbetaling), som vi kjøper som bulk etter vekt
+function underMinstepris(c, usdP) {
+  return (CONFIG.setLowRarities || []).includes(c.rarity || "") && payout(usdP, "NM", "cash", c.lang) < (CONFIG.setMinNok || 0);
 }
 // Kan varianten legges i tilbudet med denne tilstanden? (ikke skjult, ikke uten pris, og ikke «Ta kontakt»)
 const settKanLeggesTil = (c, usdP, cond) => settVises(c, usdP) && !rarityContact(c) && !overCap(usdP, cond, c.lang);
@@ -1865,10 +1870,8 @@ function renderSett() {
     for (const c of kort) box.appendChild(settRad(c));
   }
   if (!box.children.length) box.innerHTML = '<div class="empty">Ingen kort med dette filteret.</div>';
-  $("setLowNote").hidden = !skjult;
-  $("setLowNote").textContent = skjult
-    ? skjult + " kort vises ikke her: billige kort (under " + fmtKr(CONFIG.setMinNok).replace(",00", "") + " i Near Mint) og vanlig basisenergi. Dem kjøper vi som bulk etter vekt, se «Bulk etter vekt» lenger ned. Du kan fortsatt søke dem opp enkeltvis."
-    : "";
+  // Billige kort skjules stille: ingen melding om 5 kr-grensen (setLowNote står tom og skjult)
+  $("setLowNote").hidden = true;
   settSum();
 }
 
@@ -1900,7 +1903,7 @@ function settRad(c) {
   const rekkefølge = Object.keys(VARIANT_LABEL);  // samme rekkefølge på alle kort: Normal, Holo, Reverse …
   const varianter = c.variants.slice().sort((a, b) => (rekkefølge.indexOf(a[0]) + 1 || 99) - (rekkefølge.indexOf(b[0]) + 1 || 99));
   for (const [v, usdP] of varianter) {
-    if (!settVises(c, usdP)) continue;  // f.eks. vanlig utgave under 5 kr, når reverse holo-utgaven er verdt mer
+    if (!settVises(c, usdP)) continue;  // f.eks. varianter uten pris
     const k = c.id + "|" + v, ok = settKanLeggesTil(c, usdP, cond);
     const r = usdP ? payoutRange(usdP, cond, mode, c.lang) : null;
     const cell = document.createElement("div");
@@ -2231,7 +2234,7 @@ async function importerFil(fil) {
     const c = t.c, vv = velgVariant(c, r.variant);
     if (!vv) { hoppet.push([etikett(r), "har ingen markedspris"]); continue; }
     const usdP = usdFor(c, vv.v);
-    if (!settVises(c, usdP)) { hoppet.push([etikett(r), bulkGrunn(c)]); continue; }
+    if (!settVises(c, usdP) || underMinstepris(c, usdP)) { hoppet.push([etikett(r), bulkGrunn(c)]); continue; }
     if (rarityContact(c)) { hoppet.push([etikett(r), "ta kontakt med oss om dette kortet"]); continue; }
     const cond = TILSTAND_TEKST(r.tilstand) || "Usikker";
     const nøkkel = c.id + "|" + vv.v + "|" + cond;
@@ -2267,7 +2270,7 @@ function renderImport() {
   impSum();
 }
 function impRad(x, i) {
-  const c = x.c, ok = settKanLeggesTil(c, usdFor(c, x.v), x.cond);
+  const c = x.c, ok = impKan(x);
   const row = document.createElement("div");
   row.className = "setrow";
   row.dataset.i = i;
@@ -2294,7 +2297,8 @@ function impRad(x, i) {
     '<div class="svq"><button type="button" data-steg="-1" aria-label="Færre">−</button>' +
     '<input type="number" min="0" max="999" step="1" inputmode="numeric" placeholder="0">' +
     '<button type="button" data-steg="1" aria-label="Flere">+</button></div>';
-  cell.querySelector(".svp").textContent = !ok ? "Ta kontakt" : r ? fmtRange(r[0], r[1]) : fmtKr(payout(usdP, x.cond, mode, c.lang));
+  cell.querySelector(".svp").textContent = !ok ? (underMinstepris(c, usdP) ? "Bulk etter vekt" : "Ta kontakt")
+    : r ? fmtRange(r[0], r[1]) : fmtKr(payout(usdP, x.cond, mode, c.lang));
   const inp = cell.querySelector("input");
   inp.value = x.n || "";
   inp.setAttribute("aria-label", "Antall " + c.name + " " + c.number);
@@ -2303,7 +2307,9 @@ function impRad(x, i) {
   return row;
 }
 // Linjene som kan legges til akkurat nå
-const impKlare = () => impLinjer.filter((x) => x.n > 0 && settKanLeggesTil(x.c, usdFor(x.c, x.v), x.cond));
+// Importen holder alltid billige vanlige kort utenfor (bulk etter vekt), også når settoversikten viser dem
+const impKan = (x) => settKanLeggesTil(x.c, usdFor(x.c, x.v), x.cond) && !underMinstepris(x.c, usdFor(x.c, x.v));
+const impKlare = () => impLinjer.filter((x) => x.n > 0 && impKan(x));
 function impSum() {
   let n = 0, lo = 0, hi = 0;
   for (const x of impKlare()) {

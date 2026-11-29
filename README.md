@@ -109,7 +109,7 @@ bekreftelses-e-posten), skriver inn referanse og e-post, og ser en tidslinje og 
 | Venter på godkjenning | Forespørsel innsendt – avvent bekreftelse | portalen (over 10 000 kr eller kort som selges sjelden) |
 | Ny / Godkjent | Send pakken (med adressen) | portalen / **PokéNordic → Godkjenn valgt innsending** (sender e-post) |
 | Under transport | Under transport (med sporingsnummer) | selgeren trykker «Jeg har sendt pakken» (du får e-post) |
-| Mottatt | Pakken har ankommet, under kontroll 1–2 virkedager | **PokéNordic → Merk valgt tilbud som mottatt** (sender e-post) |
+| Mottatt | Pakken har ankommet, under kontroll 1–2 virkedager | Velg **Mottatt** i Status-kolonnen, eller **PokéNordic → Merk valgt tilbud som mottatt**. Begge sender e-post til selgeren (bare én gang per tilbud). Nedtrekkslista krever at du har valgt **PokéNordic → Slå på e-post når status settes til Mottatt** én gang |
 | Endelig tilbud sendt → Godtatt → Betalt | som før | som før |
 
 Før det endelige tilbudet ser selgeren tilstanden og prisene fra innsendingen; etterpå justert tilstand,
