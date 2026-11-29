@@ -1169,10 +1169,11 @@ const CONFIG = {
   jpCashRate: 0.72,                 // egen utbetalingssats for japanske kort (null = som engelske)
   jpTradeRate: 0.80,              // egen innbyttesats for japanske kort (null = som engelske)
   // Billige vanlige kort: varianter under setMinNok (utbetaling, NM) kjøpes som bulk etter vekt, unntatt kort med
-  // høyere sjeldenhet enn setLowRarities. Gjelder alltid importen («Importer samling»). I settoversikten bare når
-  // setShowCheap er false. Test: true = alle kort vises i settoversikten. Sett til false for å skjule dem igjen.
+  // høyere sjeldenhet enn setLowRarities. Gjelder alltid importen («Importer samling»). I settoversikten skjules bare
+  // billige varianter som ikke står i setCheapVariants: nå vises billige Reverse Holo og Holo, mens billige
+  // non-holo (Normal, 1st Edition, Unlimited) skjules. [] = skjul alle billige varianter igjen.
   setMinNok: 5,
-  setShowCheap: true,
+  setCheapVariants: ["R", "H", "1H", "UH"],
   setLowRarities: ["Common", "Uncommon", "Rare", "Holo Rare", "Common Holo", "Promo", "None", "Unconfirmed", ""],
   setEnergyMinNok: 20,              // basisenergi («Basic Fire Energy») vises bare fra denne verdien (f.eks. gull-energi)
   setHideJpRarities: ["Pikachu Rare"], // japanske sjeldenheter som aldri vises i settoversikten
@@ -1827,20 +1828,21 @@ function renderSettListe() {
   }).join("");
 }
 
-// Vises varianten i settoversikten? Ingen pris, vanlig basisenergi og skjulte japanske sjeldenheter vises ikke.
-// Billige vanlige kort skjules bare når CONFIG.setShowCheap er false.
-function settVises(c, usdP) {
+// Vises varianten v i settoversikten? Ingen pris, vanlig basisenergi og skjulte japanske sjeldenheter vises ikke.
+// Billige vanlige kort vises bare i variantene i CONFIG.setCheapVariants (Reverse Holo og Holo), ikke som non-holo.
+// Uten v (importen) sjekkes ikke prisgrensen her; importen bruker underMinstepris selv.
+function settVises(c, usdP, v) {
   if (!usdP) return false;
   if (c.lang === "jp" && (CONFIG.setHideJpRarities || []).includes(c.rarity)) return false;
   if (/^Basic .*Energy\b/i.test(c.name)) return payout(usdP, "NM", "cash", c.lang) >= (CONFIG.setEnergyMinNok || 0);
-  return CONFIG.setShowCheap || !underMinstepris(c, usdP);
+  return !v || (CONFIG.setCheapVariants || []).includes(v) || !underMinstepris(c, usdP);
 }
 // Billig vanlig kort (under CONFIG.setMinNok i NM-utbetaling), som vi kjøper som bulk etter vekt
 function underMinstepris(c, usdP) {
   return (CONFIG.setLowRarities || []).includes(c.rarity || "") && payout(usdP, "NM", "cash", c.lang) < (CONFIG.setMinNok || 0);
 }
 // Kan varianten legges i tilbudet med denne tilstanden? (ikke skjult, ikke uten pris, og ikke «Ta kontakt»)
-const settKanLeggesTil = (c, usdP, cond) => settVises(c, usdP) && !rarityContact(c) && !overCap(usdP, cond, c.lang);
+const settKanLeggesTil = (c, usdP, cond, v) => settVises(c, usdP, v) && !rarityContact(c) && !overCap(usdP, cond, c.lang);
 
 function renderSett() {
   const g = settGrupper().find((x) => x.key === settGruppe);
@@ -1859,7 +1861,7 @@ function renderSett() {
   let skjult = 0;
   for (const si of g.sett) {
     const alle = CARDS.filter((c) => c.si === si);
-    const synlige = alle.filter((c) => c.variants.some(([, u]) => settVises(c, u)));
+    const synlige = alle.filter((c) => c.variants.some(([v, u]) => settVises(c, u, v)));
     skjult += alle.length - synlige.length;
     const kort = synlige
       .sort((a, b) => nrSort(a.number) - nrSort(b.number) || String(a.number).localeCompare(String(b.number)))
@@ -1903,8 +1905,8 @@ function settRad(c) {
   const rekkefølge = Object.keys(VARIANT_LABEL);  // samme rekkefølge på alle kort: Normal, Holo, Reverse …
   const varianter = c.variants.slice().sort((a, b) => (rekkefølge.indexOf(a[0]) + 1 || 99) - (rekkefølge.indexOf(b[0]) + 1 || 99));
   for (const [v, usdP] of varianter) {
-    if (!settVises(c, usdP)) continue;  // f.eks. varianter uten pris
-    const k = c.id + "|" + v, ok = settKanLeggesTil(c, usdP, cond);
+    if (!settVises(c, usdP, v)) continue;  // f.eks. non-holo under 5 kr, når reverse holo-utgaven vises
+    const k = c.id + "|" + v, ok = settKanLeggesTil(c, usdP, cond, v);
     const r = usdP ? payoutRange(usdP, cond, mode, c.lang) : null;
     const cell = document.createElement("div");
     cell.className = "svc" + (ok ? "" : " stopp") + (settValg.get(k) > 0 ? " har" : "");
@@ -1934,7 +1936,7 @@ function settLinjer() {
     if (!c) continue;
     const usdP = (c.variants.find((x) => x[0] === v) || [])[1];
     const cond = condFor(c.id);
-    if (settKanLeggesTil(c, usdP, cond)) ut.push({ c, v, n, usdP, cond });
+    if (settKanLeggesTil(c, usdP, cond, v)) ut.push({ c, v, n, usdP, cond });
   }
   return ut;
 }
