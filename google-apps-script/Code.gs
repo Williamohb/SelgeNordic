@@ -51,7 +51,9 @@ const CARD_HEADERS = [
 // «Tilstand» er det selgeren oppga. «Justert tilstand» fyller du inn når du kontrollerer kortet;
 // da regnes «Pris/stk (kr)» automatisk ut på nytt (se onEdit).
 // «Kontrollert» er en avkrysningsboks du bruker for å holde styr på hvilke kort du har sjekket.
-const CARD_EXTRA = ["Kontrollert", "Justert tilstand", "Innsendt pris/stk (kr)", "Innsendt antall"];
+// «Merknad» er en forklaring til selgeren (f.eks. «Feil kort i innsendingen: dette er …»). Den vises under kortet
+// på statussiden, i e-posten med det endelige tilbudet, på godta-siden og på kjøpsbeviset, men først når det endelige tilbudet er sendt.
+const CARD_EXTRA = ["Kontrollert", "Justert tilstand", "Innsendt pris/stk (kr)", "Innsendt antall", "Merknad"];
 
 /* ======================================================================
    1. Mottak av tilbud fra portalen
@@ -68,8 +70,9 @@ function doPost(e) {
 
     const lock = LockService.getScriptLock();
     lock.waitLock(20000);
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    let rad = 0;  // raden i «Tilbud», til eventuelle e-postfeil
     try {
-      const ss = SpreadsheetApp.getActiveSpreadsheet();
       const offers = sheet_(ss, "Tilbud", OFFER_HEADERS);
       const cards = sheet_(ss, "Kort", CARD_HEADERS);
       const now = new Date();
@@ -79,11 +82,9 @@ function doPost(e) {
         s.minor ? "Ja" : "Nei", s.guardianName || "", s.guardianContact || "",
         d.modeName, d.rate, d.count, d.total, d.altTotal, d.usdNok, d.pricesDate, s.note || ""
       ].map(safe_));
+      rad = offers.getLastRow();
       // Kopi av det innsendte, så statussiden kan vise kort du har slettet fra fanen Kort som «fjernet»
-      setOffer_(ss, offers.getLastRow(), {
-        "Krever godkjenning": d.needsApproval ? "Ja" : "Nei",
-        "Innsendt liste": JSON.stringify(d.lines.map((l) => [String(l.nr), String(l.name), String(l.set || ""), String(l.number || ""), Number(l.qty) || 0, Number(l.each) || 0, String(l.cond || ""), Number(l.tcgId) || 0])).slice(0, 49000)
-      });
+      setOffer_(ss, rad, Object.assign({ "Krever godkjenning": d.needsApproval ? "Ja" : "Nei" }, innsendtListe_(d.lines)));
       const rows = d.lines.map((l) => [
         now, d.ref, l.nr, l.name, l.set, l.number, l.variant, l.cond,
         l.qty, l.usd, l.each, l.sum, l.tcgId, "Ny"
@@ -105,26 +106,57 @@ function doPost(e) {
       lock.releaseLock();
     }
 
-    sendMail_({
-      to: OWNER_EMAIL,
-      subject: (d.needsApproval ? "⚠ KREVER GODKJENNING – " : "") + "Nytt tilbud #" + d.ref + " – " + d.seller.name + " – " + kr_(d.total) + " (" + d.modeName.toLowerCase() + ")",
-      htmlBody: mailHtml_(d, true),
-      replyTo: isEmail_(d.seller.contact) ? d.seller.contact : OWNER_EMAIL,
-      name: SENDER_NAME
-    });
-    if (SEND_SELLER_COPY && isEmail_(d.seller.contact)) {
+    // Tilbudet er lagret. E-postene sendes hver for seg: feiler én (f.eks. tom e-postkvote), får selgeren
+    // likevel «sendt inn» i portalen, og feilen skrives i kolonnen «E-postfeil» i fanen «Tilbud».
+    const epostfeil = [];
+    try {
       sendMail_({
-        to: d.seller.contact,
-        subject: "Vi har mottatt tilbudet ditt #" + d.ref,
-        htmlBody: mailHtml_(d, false),
-        replyTo: OWNER_EMAIL,
+        to: OWNER_EMAIL,
+        subject: (d.needsApproval ? "⚠ KREVER GODKJENNING – " : "") + "Nytt tilbud #" + d.ref + " – " + d.seller.name + " – " + kr_(d.total) + " (" + d.modeName.toLowerCase() + ")",
+        htmlBody: mailHtml_(d, true),
+        replyTo: isEmail_(d.seller.contact) ? d.seller.contact : OWNER_EMAIL,
         name: SENDER_NAME
       });
+    } catch (err) { epostfeil.push("varsel til oss: " + ((err && err.message) || err)); }
+    // d.stille: lagt inn for hånd med legg_inn_tilbud.py --uten-kvittering (selgeren har allerede sendt oss teksten)
+    if (SEND_SELLER_COPY && !d.stille && isEmail_(d.seller.contact)) {
+      try {
+        sendMail_({
+          to: d.seller.contact,
+          subject: "Vi har mottatt tilbudet ditt #" + d.ref,
+          htmlBody: mailHtml_(d, false),
+          replyTo: OWNER_EMAIL,
+          name: SENDER_NAME
+        });
+      } catch (err) { epostfeil.push("kvittering til selgeren: " + ((err && err.message) || err)); }
+    }
+    if (epostfeil.length && rad) {
+      try { setOffer_(ss, rad, { "E-postfeil": new Date().toLocaleString("nb-NO", { timeZone: TZ }) + ": " + epostfeil.join(" | ") }); } catch (e) {}
     }
     return json_({ ok: true, ref: d.ref });
   } catch (err) {
-    return json_({ ok: false, error: String((err && err.message) || err) });
+    const feil = String((err && err.message) || err);
+    varsleFeiletInnsending_(e, feil);
+    return json_({ ok: false, error: feil });
   }
+}
+
+// Når en innsending fra portalen feiler (ikke lagret), får du e-post med feilen og selgerens kontaktinfo,
+// så tilbudet ikke forsvinner. Ikke for statussiden, nettbutikken eller roboter.
+function varsleFeiletInnsending_(e, feil) {
+  try {
+    const d = JSON.parse((e && e.postData && e.postData.contents) || "{}");
+    if (d.api || d.handling || d.website || !d.ref || !d.seller) return;
+    const s = d.seller || {}, linjer = Array.isArray(d.lines) ? d.lines.length : 0;
+    const kort = Array.isArray(d.lines) ? d.lines.reduce((n, l) => n + (Number(l.qty) || 0), 0) : 0;
+    sendMail_({ to: OWNER_EMAIL, name: SENDER_NAME, replyTo: isEmail_(s.contact) ? String(s.contact) : OWNER_EMAIL,
+      subject: "⚠ Innsending feilet #" + String(d.ref).slice(0, 10) + " – " + String(s.name || "ukjent").slice(0, 80),
+      htmlBody: '<div style="font-family:Arial,sans-serif;font-size:14px;color:#111">' +
+        "<p><b>Et tilbud fra portalen ble ikke lagret.</b> Selgeren fikk beskjed om å sende teksten på e-post.</p>" +
+        "<p>Feil: <b>" + esc_(feil) + "</b></p>" +
+        "<p>Referanse: #" + esc_(String(d.ref).slice(0, 10)) + "<br>Selger: " + esc_(String(s.name || "").slice(0, 200)) +
+        "<br>E-post: " + esc_(String(s.contact || "").slice(0, 200)) + "<br>" + kort + " kort på " + linjer + " linjer, estimert " + esc_(kr_(Number(d.total) || 0)) + "</p></div>" });
+  } catch (x) {}
 }
 
 /* ======================================================================
@@ -239,6 +271,8 @@ function onOpen() {
     .addItem("Ordne fanen Kort (ramme og sortering)", "tidyCards")
     .addItem("Nøkkel for nettbutikken (PNordic)", "makeApiKey")
     .addItem("Slå på e-post når status settes til Mottatt", "slaPaStatusEpost")
+    .addItem("Test e-post til meg", "testEpost")
+    .addItem("Send kvittering for valgt tilbud til selgeren", "sendKvittering")
     .addItem("Slik fungerer det", "showHelp")
     .addToUi();
 }
@@ -390,23 +424,32 @@ function sendFinalOffer() {
   const pdf = receiptPdf_(offer, lines, total, null);
   const file = folder_().createFile(pdf);
 
+  // Token først (godta-lenken trenger den), men status settes ikke før e-posten faktisk er sendt.
+  // Ellers ville tilbudet stått som «Endelig tilbud sendt» selv om sendingen feilet.
+  setOffer_(ss, rowNum, { "Token": token });
+
+  const base = WEBAPP_URL;
+  const link = (a) => base + "?a=" + a + "&ref=" + encodeURIComponent(offer.ref) + "&t=" + encodeURIComponent(token);
+  try {
+    sendMail_({
+      to: offer.contact,
+      subject: "Endelig tilbud #" + offer.ref + " fra PokéNordic – " + kr_(total),
+      htmlBody: finalOfferMail_(offer, lines, total, link("godta"), link("avsla")),
+      attachments: [pdf],
+      replyTo: OWNER_EMAIL,
+      name: SENDER_NAME
+    });
+  } catch (err) {
+    ui.alert("E-posten ble IKKE sendt", "Tilbud #" + offer.ref + " til " + offer.contact + " feilet:\n\n" + (err && err.message || err) +
+      "\n\nStatus er ikke endret. Prøv igjen, eller send tilbudet manuelt.", ui.ButtonSet.OK);
+    return;
+  }
+
   setOffer_(ss, rowNum, {
     "Status": "Endelig tilbud sendt",
     "Endelig sum (kr)": total,
     "Endelig tilbud sendt": new Date(),
-    "Token": token,
     "Kjøpsbevis": file.getUrl()
-  });
-
-  const base = WEBAPP_URL;
-  const link = (a) => base + "?a=" + a + "&ref=" + encodeURIComponent(offer.ref) + "&t=" + encodeURIComponent(token);
-  sendMail_({
-    to: offer.contact,
-    subject: "Endelig tilbud #" + offer.ref + " fra PokéNordic – " + kr_(total),
-    htmlBody: finalOfferMail_(offer, lines, total, link("godta"), link("avsla")),
-    attachments: [pdf],
-    replyTo: OWNER_EMAIL,
-    name: SENDER_NAME
   });
   ui.alert("Sendt til " + offer.contact + ".\nKjøpsbeviset (til godkjenning) ligger i Google Drive-mappa «" + DRIVE_FOLDER + "».");
 }
@@ -497,6 +540,7 @@ function statusLinjer_(ss, ref, endelig) {
       removed: endelig && !/avvist/i.test(String(g("Status"))) && (FJERNET_RE.test(String(g("Status"))) || qty === 0) ?
         (/mangler/i.test(String(g("Status"))) ? "mangler" : "fjernet") : "",
       tcgId: Number(g("TCGPlayer-ID")) || 0,  // portalen viser kortbildet
+      note: endelig ? String(g("Merknad") || "").trim() : "",  // merknaden vises først med det endelige tilbudet
       // Det selgeren sendte inn, så statussiden kan liste endringene etter kontrollen (bare etter endelig tilbud)
       givenEach: endelig ? innsendt : null,
       givenQty: endelig && g("Innsendt antall") !== "" ? num_(g("Innsendt antall")) : null
@@ -911,7 +955,11 @@ function readOffer_(ss, rowNum) {
     token: String(g("Token") || ""), received: g("Mottatt"),
     needsApproval: String(g("Krever godkjenning")) === "Ja" || ["Venter på godkjenning", "Godkjent"].indexOf(String(g("Status"))) >= 0,
     tracking: String(g("Sporing") || ""),
-    submitted: (() => { try { return JSON.parse(String(g("Innsendt liste") || "[]")); } catch (e) { return []; } })()
+    submitted: (() => {
+      let s = "";
+      for (let i = 0; i < INNSENDT_DELER; i++) s += innsendtDel_(g(innsendtKol_(i)));
+      try { return JSON.parse(s || "[]"); } catch (e) { return []; }
+    })()
   };
 }
 
@@ -953,7 +1001,8 @@ function readLines_(ss, ref, writeBack) {
       nr: String(g("Varenr")), name: String(g("Kort")), set: String(g("Sett")), number: String(g("Nummer")),
       variant: String(g("Variant")), cond: adjusted || given, givenCond: given, changed: !!adjusted && adjusted.toUpperCase() !== given.toUpperCase(),
       checked: c["Kontrollert"] ? g("Kontrollert") === true || String(g("Kontrollert")).toUpperCase() === "TRUE" : false,
-      qty: qty, each: each, sum: sum, bulk: String(g("Variant")) === "per kg"
+      qty: qty, each: each, sum: sum, bulk: String(g("Variant")) === "per kg",
+      note: c["Merknad"] ? String(g("Merknad") || "").trim() : ""
     });
   }
   return out;
@@ -976,7 +1025,8 @@ function receiptPdf_(o, lines, total, sig) {
   const tdr = td + ";text-align:right;white-space:nowrap";
   const rows = lines.map((l) =>
     "<tr><td style=\"" + td + ";font-family:monospace\">" + esc_(l.nr) + "</td><td style=\"" + td + "\">" + esc_(l.name) +
-    "<br><span style=\"color:#555\">" + esc_([l.set, l.number, l.bulk ? "" : l.variant].filter(String).join(" · ")) + "</span></td>" +
+    "<br><span style=\"color:#555\">" + esc_([l.set, l.number, l.bulk ? "" : l.variant].filter(String).join(" · ")) + "</span>" +
+    (l.note ? "<br><i style=\"color:#8A3E10\">Merknad: " + esc_(l.note) + "</i>" : "") + "</td>" +
     "<td style=\"" + td + "\">" + esc_(l.cond) + "</td><td style=\"" + tdr + "\">" + esc_(l.bulk ? String(l.qty).replace(".", ",") + " kg" : l.qty) +
     "</td><td style=\"" + tdr + "\">" + kr_(l.each) + (l.bulk ? "/kg" : "") + "</td><td style=\"" + tdr + "\">" + kr_(l.sum) + "</td></tr>").join("");
   const status = sig
@@ -1011,11 +1061,19 @@ function receiptPdf_(o, lines, total, sig) {
 function finalOfferMail_(o, lines, total, acceptUrl, declineUrl) {
   const btn = (url, text, bg) => '<a href="' + esc_(url) + '" style="display:inline-block;padding:12px 20px;margin:4px 6px 4px 0;border-radius:8px;background:' + bg + ';color:#fff;font-weight:bold;text-decoration:none">' + text + "</a>";
   const changed = Math.abs(total - o.estimate) >= 0.01;
+  // Gmail i Apps Script godtar maks ~200 kB i e-postteksten. Store tilbud får bare summen i e-posten;
+  // hele lista står i det vedlagte kjøpsbeviset og på godta-siden.
+  let table = summary_(o, lines, total);
+  if (Utilities.newBlob(table).getBytes().length > 150000) {
+    table = "<p>" + lines.length + " linjer – hele lista står i det vedlagte kjøpsbeviset (PDF) og på siden du kommer til når du trykker «Godta og signer».</p>" +
+      "<p><b>" + (o.mode === "Utbetaling" ? "Utbetaling" : "Butikkreditt") + ": " + kr_(total) + "</b></p>";
+  }
   return '<div style="font-family:Arial,sans-serif;font-size:14px;color:#111">' +
     "<p>Hei " + esc_(o.name) + "!</p>" +
     "<p>Vi har kontrollert kortene dine. Her er det endelige tilbudet for <b>#" + esc_(o.ref) + "</b>:</p>" +
-    summary_(o, lines, total) +
-    (changed ? '<p style="color:#555">Estimatet ditt var ' + kr_(o.estimate) + ". Endringen skyldes tilstand, antall eller kort vi ikke kan kjøpe.</p>" : "") +
+    table +
+    (changed ? '<p style="color:#555">Estimatet ditt var ' + kr_(o.estimate) + ". Endringen skyldes tilstand, antall eller kort vi ikke kan kjøpe" +
+      (lines.some((l) => l.note) ? ". Se merknadene under kortene." : ".") + "</p>" : "") +
     "<p>Kjøpsbeviset ligger vedlagt. Godtar du, signerer du ved å trykke på knappen og skrive inn navnet ditt.</p>" +
     "<p>" + btn(acceptUrl, "Godta og signer", "#1E6FDA") + btn(declineUrl, "Avslå", "#8A3E10") + "</p>" +
     '<p style="color:#555;font-size:13px">Avslår du, sender vi kortene tilbake, og du betaler returfrakten. Spørsmål? Svar på denne e-posten.</p>' +
@@ -1028,7 +1086,8 @@ function summary_(o, lines, total) {
   return '<table style="border-collapse:collapse;width:100%;max-width:640px">' + lines.map((l) =>
     "<tr><td " + td + ">" + esc_(l.name) + '<br><span style="color:#666;font-size:12px">' + esc_([l.set, l.number].filter(String).join(" · ")) + " · " + esc_(l.cond) +
     (l.changed ? (/usikker/i.test(l.givenCond) ? " (vurdert av oss)" : " (du oppga " + esc_(l.givenCond) + ")") : "") +
-    "</span></td><td " + tdr + ">" + esc_(l.bulk ? String(l.qty).replace(".", ",") + " kg" : l.qty + " stk") + "</td><td " + tdr + ">" + kr_(l.sum) + "</td></tr>").join("") +
+    "</span>" + (l.note ? '<br><i style="color:#8A3E10;font-size:12px">Merknad: ' + esc_(l.note) + "</i>" : "") +
+    "</td><td " + tdr + ">" + esc_(l.bulk ? String(l.qty).replace(".", ",") + " kg" : l.qty + " stk") + "</td><td " + tdr + ">" + kr_(l.sum) + "</td></tr>").join("") +
     "</table><p><b>" + (o.mode === "Utbetaling" ? "Utbetaling" : "Butikkreditt") + ": " + kr_(total) + "</b></p>";
 }
 
@@ -1052,11 +1111,68 @@ function hidden_(o) {
 
 /* ---------- hjelpefunksjoner ---------- */
 
+// Menyvalg: sender «Vi har mottatt tilbudet ditt» for tilbudet på valgt rad, med kortene slik de står i fanen
+// «Kort» nå. Brukes for tilbud lagt inn for hånd (legg_inn_tilbud.py --uten-kvittering), eller når kvitteringen
+// ikke kom fram. Spør før den sender.
+function sendKvittering() {
+  const ui = SpreadsheetApp.getUi();
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sh = ss.getActiveSheet();
+  if (sh.getName() !== "Tilbud") { ui.alert("Gå til fanen «Tilbud» og klikk på raden til tilbudet først."); return; }
+  const rad = sh.getActiveRange().getRow();
+  if (rad < 2) { ui.alert("Klikk på raden til tilbudet (ikke overskriften)."); return; }
+  const o = readOffer_(ss, rad);
+  if (!o.ref) { ui.alert("Fant ingen referanse på denne raden."); return; }
+  if (!isEmail_(o.contact)) { ui.alert("Selgeren har ingen gyldig e-postadresse: " + o.contact); return; }
+  const lines = readLines_(ss, o.ref, false);
+  if (!lines.length) { ui.alert("Fant ingen kort for #" + o.ref + " i fanen «Kort»."); return; }
+  const c = cols_(sh, []);
+  const v = sh.getRange(rad, 1, 1, sh.getLastColumn()).getValues()[0];
+  const g = (h) => (c[h] ? v[c[h] - 1] : "");
+  const dato = (x) => (x instanceof Date ? Utilities.formatDate(x, TZ, "dd.MM.yyyy") : String(x || ""));
+  const kg = Math.round(lines.filter((l) => l.bulk).reduce((s, l) => s + l.qty, 0) * 10) / 10;
+  const antall = lines.filter((l) => !l.bulk).reduce((s, l) => s + l.qty, 0);
+  const d = {
+    ref: o.ref, lines: lines, modeName: o.mode || "Utbetaling", rate: num_(g("Sats")) || 0.78,
+    count: antall, countText: antall + " kort" + (kg ? " + " + String(kg).replace(".", ",") + " kg bulk" : ""),
+    total: round2_(lines.reduce((s, l) => s + l.sum, 0)), needsApproval: o.status === "Venter på godkjenning",
+    pricesDate: dato(g("Prisdato")), usdNok: String(g("USD/NOK")),
+    seller: { name: o.name, contact: o.contact, street: o.street, zip: o.zip, city: o.city, minor: o.minor,
+      guardianName: o.guardian, guardianContact: o.guardianContact, note: String(g("Kommentar") || "") }
+  };
+  if (ui.alert("Sende kvittering for #" + o.ref + "?", "«Vi har mottatt tilbudet ditt #" + o.ref + "» sendes til " + o.contact + " med " +
+      d.countText + " og estimert " + kr_(d.total) + ".", ui.ButtonSet.YES_NO) !== ui.Button.YES) return;
+  sendMail_({ to: o.contact, subject: "Vi har mottatt tilbudet ditt #" + o.ref, htmlBody: mailHtml_(d, false), replyTo: OWNER_EMAIL, name: SENDER_NAME });
+  ui.alert("Kvitteringen for #" + o.ref + " er sendt til " + o.contact + ".");
+}
+
+// Menyvalg: sender en test-e-post til OWNER_EMAIL og viser hvor mange e-poster som er igjen i dag,
+// og om avsenderadressen er godkjent. Brukes når varsler om nye tilbud ikke kommer fram.
+function testEpost() {
+  const ui = SpreadsheetApp.getUi();
+  let aliases = [];
+  try { aliases = GmailApp.getAliases().map((a) => String(a).toLowerCase()); } catch (e) {}
+  const kvote = MailApp.getRemainingDailyQuota();
+  let res;
+  try {
+    sendMail_({ to: OWNER_EMAIL, subject: "Test fra innkjøpsregnearket", name: SENDER_NAME,
+      htmlBody: "<p>Kommer denne fram, virker varslene om nye tilbud.</p>" });
+    res = "Test-e-post sendt til " + OWNER_EMAIL + ". Sjekk innboksen (og søppelpost) om et minutt.";
+  } catch (err) { res = "Klarte ikke å sende: " + ((err && err.message) || err); }
+  ui.alert("Test av e-post", res + "\n\nE-poster igjen i dag: " + kvote +
+    "\nSkriptet kjører som: " + Session.getEffectiveUser().getEmail() +
+    "\nAvsender " + FROM_ADDRESS + " godkjent i Gmail: " + (aliases.indexOf(FROM_ADDRESS.toLowerCase()) >= 0 ? "ja" : "nei") +
+    "\n\nNye tilbud som ikke fikk sendt e-post, får en melding i kolonnen «E-postfeil» i fanen «Tilbud».", ui.ButtonSet.OK);
+}
+
 // Sender e-post fra FROM_ADDRESS når den er godkjent som «Send e-post som» i Gmail, ellers fra kontoens egen adresse.
+// Unntak: e-post TIL FROM_ADDRESS (varslene til deg) sendes alltid fra kontoens egen adresse. En e-post fra en adresse
+// til seg selv legger Gmail ofte bare i «Sendt», så den dukker aldri opp i innboksen.
 function sendMail_(o) {
   let aliases = [];
   try { aliases = GmailApp.getAliases().map((a) => String(a).toLowerCase()); } catch (e) { aliases = []; }
-  if (FROM_ADDRESS && aliases.indexOf(FROM_ADDRESS.toLowerCase()) >= 0) {
+  const tilSegSelv = FROM_ADDRESS && String(o.to).trim().toLowerCase() === FROM_ADDRESS.toLowerCase();
+  if (FROM_ADDRESS && !tilSegSelv && aliases.indexOf(FROM_ADDRESS.toLowerCase()) >= 0) {
     const opts = { htmlBody: o.htmlBody, name: o.name || SENDER_NAME, from: FROM_ADDRESS };
     if (o.attachments) opts.attachments = o.attachments;
     if (o.replyTo) opts.replyTo = o.replyTo;
@@ -1066,12 +1182,33 @@ function sendMail_(o) {
   }
 }
 
+// Kopi av det innsendte. En celle tar maks 50 000 tegn, så store tilbud deles på flere kolonner:
+// «Innsendt liste», «Innsendt liste 2», «Innsendt liste 3» … readOffer_ setter dem sammen igjen.
+// Kopien må være hel: mangler en del, ville statussiden vist kortene i den delen som «lagt til».
+const INNSENDT_DELER = 10;
+const innsendtKol_ = (i) => "Innsendt liste" + (i ? " " + (i + 1) : "");
+function innsendtListe_(lines) {
+  const s = JSON.stringify(lines.map((l) => [String(l.nr), String(l.name), String(l.set || ""), String(l.number || ""), Number(l.qty) || 0, Number(l.each) || 0, String(l.cond || ""), Number(l.tcgId) || 0]));
+  const ut = {};
+  for (let i = 0; i * 49000 < s.length; i++) {
+    if (i >= INNSENDT_DELER) return { "Innsendt liste": "" };  // for stort: ingen kopi heller enn en halv (ingen endringslogg)
+    // «J» foran hver del, så Regneark aldri tolker en del som tall, dato eller formel («=…», «1/165»)
+    ut[innsendtKol_(i)] = "J" + s.slice(i * 49000, (i + 1) * 49000);
+  }
+  return ut;
+}
+const innsendtDel_ = (v) => { const s = String(v || ""); return s.charAt(0) === "J" ? s.slice(1) : s; };  // eldre: uten «J»
+
+// Største antall linjer i ett tilbud (samme kort i flere tilstander = flere linjer). Samme som maxLines i index.html.
+const MAKS_LINJER = 2000;
+
 function validate_(d) {
   const s = d && d.seller;
   if (!s || !s.name || !s.contact || !s.street || !/^\d{4}$/.test(String(s.zip || "")) || !s.city) throw new Error("Mangler selgeropplysninger");
   if (s.minor && (!s.guardianName || !s.guardianContact)) throw new Error("Mangler foresatt");
   if (!/^[A-Z0-9]{5}$/.test(String(d.ref || ""))) throw new Error("Ugyldig referanse");
-  if (!Array.isArray(d.lines) || !d.lines.length || d.lines.length > 300) throw new Error("Ugyldig kortliste");
+  if (!Array.isArray(d.lines) || !d.lines.length) throw new Error("Tilbudet har ingen kort");
+  if (d.lines.length > MAKS_LINJER) throw new Error("Tilbudet har " + d.lines.length + " linjer, mer enn " + MAKS_LINJER + ". Del det i to innsendinger");
   ["name", "contact", "street", "city", "guardianName", "guardianContact"].forEach((k) => { if (String(s[k] || "").length > 200) throw new Error("For lang tekst"); });
   if (String(s.note || "").length > 2000) throw new Error("For lang kommentar");
 }

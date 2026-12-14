@@ -340,6 +340,7 @@ h1 { font-family: var(--font-display); font-weight: 800; font-size: clamp(30px, 
 .st-tabell td small { display: block; color: var(--muted); font-size: 13px; }
 .st-tabell tr.avvist td { color: var(--muted); }
 .st-tabell tr.avvist .kortnavn { text-decoration: line-through; }
+.st-notat { display: block; font-size: 13px; font-style: italic; color: var(--warn); margin-top: 4px; }
 .st-merk { display: inline-block; font-size: 13px; font-weight: 600; padding: 1px 8px; border-radius: 999px; background: color-mix(in srgb, var(--warn) 14%, var(--surface)); color: var(--warn); margin-top: 4px; }
 .butikkstil .tidslinje li.ferdig .prikk, .butikkstil .tidslinje li.ferdig::after { background: var(--marine); border-color: var(--marine); }
 .butikkstil .tidslinje li.nå .prikk { border-color: var(--marine); box-shadow: 0 0 0 4px rgba(255, 201, 60, .55); }
@@ -1174,6 +1175,9 @@ const CONFIG = {
   // non-holo (Normal, 1st Edition, Unlimited) skjules. [] = skjul alle billige varianter igjen.
   setMinNok: 5,
   setCheapVariants: ["R", "H", "1H", "UH"],
+  // Japanske kort: billige vanlige kort er bulk i alle varianter. TCGplayer fører mange japanske Common/Rare som
+  // «Holo», så unntaket over ville sluppet dem gjennom. Double Rare (ex) og høyere er fortsatt unntatt.
+  setCheapVariantsJp: [],
   setLowRarities: ["Common", "Uncommon", "Rare", "Holo Rare", "Common Holo", "Promo", "None", "Unconfirmed", ""],
   setEnergyMinNok: 20,              // basisenergi («Basic Fire Energy») vises bare fra denne verdien (f.eks. gull-energi)
   setHideJpRarities: ["Pikachu Rare"], // japanske sjeldenheter som aldri vises i settoversikten
@@ -1210,6 +1214,7 @@ const CONFIG = {
   featuredMaxNok: 10000,          // startlista viser bare kort med pris (NM) opptil dette beløpet
   usdNokOverride: null,             // sett et tall (f.eks. 10.5) for å overstyre Norges Bank-kursen
   buyerContact: "kundeservice@pokenordic.no",
+  maxLines: 2000,  // største antall linjer i ett tilbud (samme som MAKS_LINJER i Code.gs)
   submitUrl: "https://script.google.com/macros/s/AKfycbyOrUEZMHXJOSA4ucmxWsHVLEwqXFM5vXmBnRpMGjryA_JTpCKbX8BMdy7_Ds5n5PKBeg/exec", // Google Apps Script-webappen, se README
   buyer: {                          // kjøper på kjøpsbeviset
     name: "PokeNordic Hornberg",
@@ -1835,7 +1840,8 @@ function settVises(c, usdP, v) {
   if (!usdP) return false;
   if (c.lang === "jp" && (CONFIG.setHideJpRarities || []).includes(c.rarity)) return false;
   if (/^Basic .*Energy\b/i.test(c.name)) return payout(usdP, "NM", "cash", c.lang) >= (CONFIG.setEnergyMinNok || 0);
-  return !v || (CONFIG.setCheapVariants || []).includes(v) || !underMinstepris(c, usdP);
+  const unntak = (c.lang === "jp" ? CONFIG.setCheapVariantsJp : CONFIG.setCheapVariants) || [];
+  return !v || unntak.includes(v) || !underMinstepris(c, usdP);
 }
 // Billig vanlig kort (under CONFIG.setMinNok i NM-utbetaling), som vi kjøper som bulk etter vekt
 function underMinstepris(c, usdP) {
@@ -2711,6 +2717,9 @@ $("sendForm").addEventListener("submit", async (e) => {
   $("formMsg").style.color = "";
   persist();
   const deal = makeDeal();
+  if (CONFIG.maxLines && deal.lines.length > CONFIG.maxLines)
+    return fail("Tilbudet har " + deal.lines.length.toLocaleString("nb-NO") + " linjer. Vi tar imot maks " + CONFIG.maxLines.toLocaleString("nb-NO") +
+      " linjer per innsending. Del kortene i to tilbud, eller send oss en e-post.");
   $("outText").textContent = buildText(deal);
   $("toast").textContent = "";
 
@@ -2735,7 +2744,7 @@ $("sendForm").addEventListener("submit", async (e) => {
       return;
     } catch (err) {
       btn.disabled = false; btn.textContent = SUBMIT_LABEL;
-      showResult(deal, false);
+      showResult(deal, false, (err && err.message) || "");
       return;
     }
   }
@@ -2759,7 +2768,7 @@ function payload(d) {
 }
 
 // sent: true = sendt automatisk, false = sending feilet, null = ingen automatisk sending
-function showResult(d, sent) {
+function showResult(d, sent, feil) {
   renderReceipt(d);
   const st = $("sendTo");
   st.textContent = "";
@@ -2804,7 +2813,9 @@ function showResult(d, sent) {
     return;
   } else if (sent === false) {
     st.append("Vi klarte ikke å sende tilbudet automatisk. Kopier teksten under og send den til ", contact(), ".");
-    $("formMsg").textContent = "";
+    // Feilmeldingen fra skriptet (f.eks. «Tilbudet har 2 400 linjer …»), så selgeren og vi ser hva som skjedde
+    $("formMsg").textContent = feil ? "Feilmelding: " + feil : "";
+    $("formMsg").style.color = feil ? "var(--warn)" : "";
   } else {
     st.append("Kopier teksten og send den til ", contact(), ".");
     $("formMsg").textContent = "Det endelige tilbudet og kjøpsbeviset får du på e-post når vi har kontrollert kortene.";
@@ -3032,7 +3043,8 @@ function tegnStatus(r) {
       (l.rejected ? '<span class="st-merk">Kjøpes ikke, sendes tilbake</span>'
         : l.removed === "mangler" ? '<span class="st-merk">Var ikke med i pakken</span>'
         : l.removed ? '<span class="st-merk">Fjernet fra tilbudet</span>'
-        : l.added ? '<span class="st-merk ny">Lagt til av oss</span>' : "") + "</td>" +
+        : l.added ? '<span class="st-merk ny">Lagt til av oss</span>' : "") +
+      (l.note ? '<span class="st-notat">Merknad: ' + esc(l.note) + "</span>" : "") + "</td>" +
       "<td>" + tilstand + "</td><td class=\"num\">" + (l.removed ? "–" : esc(l.bulk ? String(l.qty).replace(".", ",") + " kg" : l.qty)) + "</td>" +
       '<td class="num">' + (l.removed ? "–" : usikker ? "vurderes" : fmtKr(l.each)) + '</td><td class="num">' + (ute ? "–" : usikker ? "vurderes" : fmtKr(l.sum)) + "</td></tr>";
   }).join("");
@@ -3071,11 +3083,12 @@ function endringerHtml(r) {
     const før = l.givenEach != null ? l.givenEach : l.each;
     const førAntall = l.givenQty != null ? l.givenQty : l.qty;
     const iEstimatet = før && førAntall ? " (" + kr0(før * førAntall) + " i estimatet)" : "";
-    if (l.rejected) { punkter.push(hvem + ": kjøpes ikke, og sendes tilbake til deg" + iEstimatet + "."); continue; }
-    if (l.removed === "mangler") { punkter.push(hvem + ": var ikke med i pakken, og er tatt ut av tilbudet" + iEstimatet + "."); continue; }
-    if (l.removed) { punkter.push(hvem + ": fjernet fra tilbudet" + iEstimatet + "."); continue; }
+    const merk = l.note ? ' <span class="st-notat">' + esc(l.note) + "</span>" : "";
+    if (l.rejected) { punkter.push(hvem + ": kjøpes ikke, og sendes tilbake til deg" + iEstimatet + "." + merk); continue; }
+    if (l.removed === "mangler") { punkter.push(hvem + ": var ikke med i pakken, og er tatt ut av tilbudet" + iEstimatet + "." + merk); continue; }
+    if (l.removed) { punkter.push(hvem + ": fjernet fra tilbudet" + iEstimatet + "." + merk); continue; }
     if (l.added) {
-      punkter.push(hvem + ": lagt til av oss (" + esc(l.bulk ? String(l.qty).replace(".", ",") + " kg" : l.qty + " stk") + (l.bulk ? "" : ", " + esc(l.cond)) + ", " + kr0(l.sum) + ").");
+      punkter.push(hvem + ": lagt til av oss (" + esc(l.bulk ? String(l.qty).replace(".", ",") + " kg" : l.qty + " stk") + (l.bulk ? "" : ", " + esc(l.cond)) + ", " + kr0(l.sum) + ")." + merk);
       continue;
     }
     const deler = [];
@@ -3084,7 +3097,8 @@ function endringerHtml(r) {
     }
     if (førAntall !== l.qty) deler.push("antall " + esc(String(førAntall).replace(".", ",")) + " → <b>" + esc(String(l.qty).replace(".", ",")) + "</b>" + (l.bulk ? " kg" : ""));
     if (Math.abs(før - l.each) >= 0.01) deler.push("pris per " + (l.bulk ? "kg" : "stk") + " " + kr0(før) + " → <b>" + kr0(l.each) + "</b>");
-    if (deler.length) punkter.push(hvem + ": " + deler.join(", ") + ".");
+    if (deler.length) punkter.push(hvem + ": " + deler.join(", ") + "." + merk);
+    else if (l.note) punkter.push(hvem + ":" + merk);
   }
   const sum = r.finalTotal && Math.abs(r.finalTotal - r.estimate) >= 0.01
     ? '<p class="st-endringsum">Estimatet var ' + kr0(r.estimate) + ", det endelige tilbudet er <b>" + kr0(r.finalTotal) + "</b>.</p>" : "";

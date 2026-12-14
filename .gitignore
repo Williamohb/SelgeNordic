@@ -21,5 +21,8 @@ shopify-tilgang.json
 *.csv
 collectr/
 
+# Tilbud fra e-post som legges inn med legg_inn_tilbud.py (navn og adresser, skal ikke i repoet)
+manuelle-tilbud/
+
 # Kode til Shopify-temaet (limes inn i Shopify, skal ikke ligge i det offentlige repoet)
 shopify/
