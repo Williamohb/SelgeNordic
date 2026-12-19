@@ -697,10 +697,41 @@ function api_(d) {
     if (d.api === "kort") return json_({ ok: true, kort: paidCards_(ss, d.bare) });
     if (d.api === "status") return json_({ ok: true, oppdatert: setShopStatus_(ss, d.rader || []) });
     if (d.api === "salg") return json_(Object.assign({ ok: true }, addSales_(ss, d.rader || [])));
+    if (d.api === "innsendinger") return json_({ ok: true, innsendinger: innsendingerForKunder_(ss) });
     return json_({ ok: false, error: "Ukjent handling: " + d.api });
   } finally {
     lock.releaseLock();
   }
+}
+
+// Alle innsendinger med e-post, til «Min side» i nettbutikken. PNordic (innsendinger_synk.py) lagrer dem på
+// Shopify-kunden med samme e-post, så kunden bare ser sine egne. Bare det statussiden uansett viser selgeren:
+// ingen adresse, foresatt eller kontonummer.
+function innsendingerForKunder_(ss) {
+  const sh = ss.getSheetByName("Tilbud");
+  if (!sh || sh.getLastRow() < 2) return [];
+  const c = cols_(sh, []);
+  const out = [];
+  sh.getRange(2, 1, sh.getLastRow() - 1, sh.getLastColumn()).getValues().forEach((r) => {
+    const g = (h) => (c[h] ? r[c[h] - 1] : "");
+    const ref = String(g("Referanse")).trim();
+    const epost = String(g("Kontakt")).trim().toLowerCase();
+    if (!ref || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(epost)) return;
+    const mottatt = g("Mottatt");
+    out.push({
+      ref: ref,
+      epost: epost,
+      dato: mottatt instanceof Date ? Utilities.formatDate(mottatt, TZ, "yyyy-MM-dd") : String(mottatt).slice(0, 10),
+      status: String(g("Status")).trim() || "Ny",
+      kort: num_(g("Antall kort")) || 0,
+      estimert: num_(g("Estimert sum (kr)")) || 0,
+      endelig: num_(g("Endelig sum (kr)")) || 0,
+      oppgjor: String(g("Oppgjør")).trim(),
+      sporing: safe_(String(g("Sporing") || "").slice(0, 80)),
+      lenke: statusLenke_(ref)
+    });
+  });
+  return out;
 }
 
 // Kort fra betalte tilbud som ikke er lagt ut. bare = "nye" (aldri forsøkt), "backlog" eller tomt (begge).
